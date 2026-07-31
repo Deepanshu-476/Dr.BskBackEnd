@@ -1696,6 +1696,12 @@ router.post('/verifyPayment', async (req, res) => {
       fullName ||
       customerName ||
       name;
+    const fallbackAddress = [
+      address,
+      magicCustomer.address,
+      magicCustomer.shipping_address?.line1,
+      magicCustomer.billing_address?.line1
+    ].find(Boolean);
     const resolvedAddress = [
       magicAddress.line1,
       magicAddress.line2,
@@ -1703,12 +1709,12 @@ router.post('/verifyPayment', async (req, res) => {
       magicAddress.state,
       magicAddress.zipcode,
       magicAddress.country
-    ].filter(Boolean).join(', ') || address;
+    ].filter(Boolean).join(', ') || fallbackAddress || 'Address not available from checkout';
 
-    if (!resolvedEmail || !resolvedPhone || !resolvedAddress) {
+    if (!resolvedEmail || !resolvedPhone) {
       return res.status(400).json({
         success: false,
-        message: "Delivery details were not returned by Magic Checkout"
+        message: "Customer email or phone was not returned by checkout"
       });
     }
 
@@ -1843,8 +1849,9 @@ router.post('/verifyPayment', async (req, res) => {
         user.phone = formattedPhone;
         updated = true;
       }
-      if (resolvedAddress && !user.address.includes(resolvedAddress)) {
-        user.address.push(resolvedAddress);
+      const existingAddresses = Array.isArray(user.address) ? user.address : [];
+      if (resolvedAddress && !existingAddresses.includes(resolvedAddress)) {
+        user.address = [...existingAddresses, resolvedAddress];
         updated = true;
       }
       if (updated) {
@@ -1944,38 +1951,6 @@ router.post('/verifyPayment', async (req, res) => {
       const newOrder = new Order(orderData);
       savedOrder = await newOrder.save();
       console.log("✅ Order created in database:", savedOrder._id);
-
-      await createDelhiveryShipmentForOrder(savedOrder);
-      
-      // ✅ SEND EMAIL HERE - After order is successfully saved
-      try {
-        console.log("Sending order confirmation email...");
-        const emailResult = await sendOrderConfirmationEmailDynamic(
-          savedOrder.toObject(), 
-          userEmail, 
-          userName,
-          newUserDetails
-        );
-        
-        if (emailResult.success) {
-          console.log(`✅ Order confirmation email sent to ${userEmail}`);
-          savedOrder.emailSent = true;
-          savedOrder.emailSentAt = new Date();
-          savedOrder.emailError = null;
-          await savedOrder.save();
-        } else {
-          console.log(`⚠️ Email sending failed: ${emailResult.error}`);
-          savedOrder.emailSent = false;
-          savedOrder.emailError = emailResult.error;
-          await savedOrder.save();
-        }
-      } catch (emailError) {
-        console.error("Error in email sending:", emailError);
-        savedOrder.emailSent = false;
-        savedOrder.emailError = emailError.message;
-        await savedOrder.save();
-      }
-      
     } catch (dbError) {
       console.error("Database error:", dbError);
       return res.status(500).json({
@@ -1984,6 +1959,63 @@ router.post('/verifyPayment', async (req, res) => {
         error: dbError.message
       });
     }
+
+    // Post-save side effects should never block the successful order response.
+    // If shipping or email fails, the order still exists in MongoDB and can be
+    // processed manually from the admin panel.
+    createDelhiveryShipmentForOrder(savedOrder).catch(error => {
+      console.error("Delhivery side effect failed after order save:", error);
+    });
+
+    (async () => {
+      try {
+        console.log("Sending order confirmation email...");
+        const emailResult = await sendOrderConfirmationEmailDynamic(
+          savedOrder.toObject(),
+          userEmail,
+          userName,
+          newUserDetails
+        );
+
+        if (emailResult.success) {
+          console.log(`✅ Order confirmation email sent to ${userEmail}`);
+          await Order.updateOne(
+            { _id: savedOrder._id },
+            {
+              $set: {
+                emailSent: true,
+                emailSentAt: new Date(),
+                emailError: null
+              }
+            }
+          );
+        } else {
+          console.log(`⚠️ Email sending failed: ${emailResult.error}`);
+          await Order.updateOne(
+            { _id: savedOrder._id },
+            {
+              $set: {
+                emailSent: false,
+                emailError: emailResult.error
+              }
+            }
+          );
+        }
+      } catch (emailError) {
+        console.error("Error in email sending:", emailError);
+        await Order.updateOne(
+          { _id: savedOrder._id },
+          {
+            $set: {
+              emailSent: false,
+              emailError: emailError.message
+            }
+          }
+        );
+      }
+    })().catch(error => {
+      console.error("Unexpected post-save email failure:", error);
+    });
 
     // Log success
     if (typeof logger !== 'undefined' && logger && typeof logger.info === 'function') {
