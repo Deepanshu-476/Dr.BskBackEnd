@@ -434,6 +434,80 @@ router.post('/webhook', express.raw({ type: 'application/json' }), async (req, r
   }
 });
 
+// Helper to update placeholder customer details on the order from Razorpay API
+async function updatePlaceholderCustomerDetails(order, orderId, paymentEntity) {
+  if (
+    order.address === 'N/A' ||
+    order.userName === 'guest' ||
+    order.phone === '+910000000000' ||
+    order.userEmail === 'guest@drbskhealthcare.com'
+  ) {
+    try {
+      console.log("Fetching order details from Razorpay for placeholders update...");
+      const Razorpay = require('razorpay');
+      
+      let keyId = process.env.RAZORPAY_KEY_ID;
+      let keySecret = process.env.RAZORPAY_KEY_SECRET;
+      try {
+        const settings = await PaymentSettings.findOne();
+        if (settings) {
+          keyId = settings.razorpayKeyId || keyId;
+          keySecret = settings.razorpayKeySecret || keySecret;
+        }
+      } catch (dbErr) {
+        console.error("Error fetching PaymentSettings in webhook:", dbErr.message);
+      }
+
+      const rzp = new Razorpay({
+        key_id: keyId || 'placeholder_id',
+        key_secret: keySecret || 'placeholder_secret',
+      });
+      const razorpayOrderDetails = await rzp.orders.fetch(orderId);
+      
+      const magicCustomer = razorpayOrderDetails?.customer_details || {};
+      const magicAddress = magicCustomer.shipping_address || magicCustomer.billing_address || {};
+      const resolvedEmail = magicCustomer.email || paymentEntity.email || order.userEmail;
+      const resolvedPhone = magicAddress.contact || magicCustomer.contact || paymentEntity.contact || order.phone;
+      const resolvedName = magicAddress.name || magicCustomer.name || order.userName;
+      const resolvedAddress = [
+        magicAddress.line1,
+        magicAddress.line2,
+        magicAddress.city,
+        magicAddress.state,
+        magicAddress.zipcode,
+        magicAddress.country
+      ].filter(Boolean).join(', ');
+
+      if (resolvedEmail && resolvedEmail !== 'guest@drbskhealthcare.com') {
+        order.userEmail = resolvedEmail.toLowerCase().trim();
+        order.email = resolvedEmail.toLowerCase().trim();
+      }
+      if (resolvedName && resolvedName !== 'guest') {
+        order.userName = resolvedName.trim();
+      }
+      if (resolvedPhone) {
+        let formattedPhone = resolvedPhone.toString().trim();
+        formattedPhone = formattedPhone.replace(/^\+91/, '').replace(/^91/, '');
+        if (/^\d{10}$/.test(formattedPhone)) {
+          order.phone = `+91${formattedPhone}`;
+        }
+      }
+      if (resolvedAddress) {
+        order.address = resolvedAddress.toString().trim();
+      }
+      
+      console.log("✅ Webhook updated customer placeholders with real Razorpay details:", {
+        userName: order.userName,
+        userEmail: order.userEmail,
+        phone: order.phone,
+        address: order.address
+      });
+    } catch (rzpErr) {
+      console.error("⚠️ Failed to update placeholders in webhook:", rzpErr.message);
+    }
+  }
+}
+
 // Handle payment captured
 async function handlePaymentCaptured(eventData) {
   const paymentEntity = eventData.payment.entity;
@@ -449,6 +523,9 @@ async function handlePaymentCaptured(eventData) {
       logger.warn('Order not found for payment.captured', { orderId });
       return;
     }
+
+    // Update placeholders
+    await updatePlaceholderCustomerDetails(order, orderId, paymentEntity);
 
     // Update payment info with complete details
     order.paymentInfo = {
@@ -503,6 +580,9 @@ async function handlePaymentFailed(eventData) {
       return;
     }
 
+    // Update placeholders
+    await updatePlaceholderCustomerDetails(order, orderId, paymentEntity);
+
     // Update payment info
     order.paymentInfo = {
       paymentId: paymentEntity.id,
@@ -548,6 +628,9 @@ async function handlePaymentAuthorized(eventData) {
       console.log("Order not found for authorized payment:", orderId);
       return;
     }
+
+    // Update placeholders
+    await updatePlaceholderCustomerDetails(order, orderId, paymentEntity);
 
     // Update payment info
     order.paymentInfo = {

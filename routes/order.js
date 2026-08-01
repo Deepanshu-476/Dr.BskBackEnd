@@ -12,12 +12,23 @@ const {
 const { logger } = require("../utils/logger");
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 const nodemailer = require('nodemailer');
 const { getEmailLocalPart, isUsefulCustomerName, pickCustomerName } = require('../utils/customerName');
 const { createShipmentAndPickup } = require('../services/delhiveryService');
+const { createMailTransporter } = require('../utils/mailTransporter');
 
-const EmailSettings = require('../models/EmailSettings');
 const PaymentSettings = require('../models/PaymentSettings');
+
+const normalizeOrderEmail = (value) => String(value || '').trim().toLowerCase();
+const escapeRegExp = (value) => String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const buildUserIdOrderQuery = (userId) => {
+  const userIds = [userId];
+  if (mongoose.Types.ObjectId.isValid(userId)) {
+    userIds.push(new mongoose.Types.ObjectId(userId));
+  }
+  return { userId: { $in: userIds } };
+};
 
 // Helper to get the correct Razorpay instance dynamically from settings
 const getRazorpay = async () => {
@@ -55,33 +66,33 @@ const getRazorpay = async () => {
   }
 };
 
+const isCodEnabled = async () => {
+  try {
+    let settings = await PaymentSettings.findOne();
+    if (!settings) {
+      settings = await PaymentSettings.create({ codEnabled: false });
+    }
+    return Boolean(settings.codEnabled);
+  } catch (error) {
+    console.error("Error reading COD settings:", error.message);
+    return false;
+  }
+};
+
 // Helper to get dynamic transporter and settings
 const getDynamicTransporter = async () => {
   try {
-    let settings = await EmailSettings.findOne();
-    if (!settings) {
-      settings = await EmailSettings.create({});
-    }
-    
-    const smtpUser = settings.senderEmail || process.env.SMTP_USER || 'drbskhealthcare@gmail.com';
-    const smtpPass = settings.senderPassword || process.env.SMTP_PASS || '***REMOVED***';
-    
-    console.log("Creating dynamic transporter with email:", smtpUser);
-    
-    const dynamicTransporter = nodemailer.createTransport({
-      host: 'smtp.gmail.com',
-      port: 587,
-      secure: false,
-      auth: {
-        user: smtpUser,
-        pass: smtpPass
-      },
-      tls: {
-        rejectUnauthorized: false
+    const { transporter, settings, senderEmail, ownerEmail } = await createMailTransporter();
+    console.log("Creating dynamic transporter with email:", senderEmail);
+
+    return {
+      transporter,
+      settings: {
+        ...(settings.toObject?.() || settings),
+        senderEmail,
+        ownerEmail
       }
-    });
-    
-    return { transporter: dynamicTransporter, settings };
+    };
   } catch (error) {
     console.error("Error creating dynamic transporter, falling back to env:", error);
     const fallbackTransporter = nodemailer.createTransport({
@@ -113,6 +124,12 @@ const sendOrderConfirmationEmailDynamic = async (order, userEmail, userName, new
     const displayOrderId = order.orderId || `BSK-O-${String(order._id).slice(-8).toUpperCase()}`;
     const senderEmail = settings.senderEmail || 'drbskhealthcare@gmail.com';
     const ownerEmail = settings.ownerEmail || 'himanshujangra0633@gmail.com';
+    const totalAmount = Number(order.totalAmount) || 0;
+    const codCharge = order.paymentMethod === 'cod' ? Number(order.codCharge) || 0 : 0;
+    const baseAmount = Number(order.baseAmount) || (codCharge > 0 ? Math.max(totalAmount - codCharge, 0) : totalAmount);
+    const codChargeText = codCharge > 0
+      ? `Items Total: ₹${baseAmount.toFixed(2)}\nCOD Charge: ₹${codCharge.toFixed(2)}\n`
+      : '';
 
     let accountSectionText = '';
     if (newUserDetails && newUserDetails.isNew) {
@@ -154,7 +171,7 @@ ORDER DETAILS:
 Order ID: ${displayOrderId}
 Order Date: ${new Date(order.createdAt).toLocaleString()}
 Status: ${order.status}
-Total Amount: ₹${parseFloat(order.totalAmount).toFixed(2)}
+${codChargeText}Total Amount: ₹${totalAmount.toFixed(2)}
 
 SHIPPING ADDRESS:
 ${userName || 'Customer'}
@@ -165,7 +182,7 @@ Email: ${userEmail}
 ORDER ITEMS:
 ${order.items.map(item => `- ${item.name} x ${item.quantity}: ₹${parseFloat(item.price).toFixed(2)} each`).join('\n')}
 
-Total: ₹${parseFloat(order.totalAmount).toFixed(2)}
+${codChargeText}Total: ₹${totalAmount.toFixed(2)}
 
 Thank you for shopping with us!
 
@@ -204,7 +221,7 @@ Payment Method: ${order.paymentMethod}
 Order Items:
 ${order.items.map(item => `- ${item.name} x ${item.quantity}: ₹${parseFloat(item.price).toFixed(2)} each`).join('\n')}
 
-Total Amount: ₹${parseFloat(order.totalAmount).toFixed(2)}
+${codChargeText}Total Amount: ₹${totalAmount.toFixed(2)}
         `
       };
       const ownerInfo = await dynamicTransporter.sendMail(ownerMailOptions);
@@ -526,20 +543,6 @@ const verifyMagicCheckoutToken = (token) => {
   return payload;
 };
 
-// Email transporter setup
-const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST || 'smtp.gmail.com',
-  port: process.env.SMTP_PORT || 587,
-  secure: false,
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS
-  },
-  tls: {
-    rejectUnauthorized: false
-  }
-});
-
 const enrichOrderCustomerNames = async (orders) => {
   const userIds = [
     ...new Set(
@@ -593,11 +596,12 @@ const generateOrderEmailTemplate = (order, user, newUserDetails = null) => {
 // Function to send order confirmation email
 const sendOrderConfirmationEmail = async (order, userEmail, userName) => {
   try {
+    const { transporter, senderEmail } = await createMailTransporter();
     const displayOrderId = order.orderId || `BSK-O-${String(order._id).slice(-8).toUpperCase()}`;
     const mailOptions = {
       from: {
         name: process.env.STORE_NAME || 'Your Store',
-        address: process.env.SMTP_FROM || process.env.SMTP_USER || 'noreply@yourstore.com'
+        address: senderEmail
       },
       to: userEmail,
       subject: `Order Confirmation #${displayOrderId} - ${process.env.STORE_NAME || 'Your Store'}`,
@@ -819,13 +823,17 @@ router.put('/orders/:orderId/payment-status', async (req, res) => {
     let backendStatus = paymentStatus;
     let actualDisplayStatus = displayStatus || paymentStatus;
     
-    if (paymentStatus === 'Paid') {
+    const normalizedPaymentStatus = String(paymentStatus || '').toLowerCase();
+
+    if (paymentStatus === 'Paid' || normalizedPaymentStatus === 'captured' || normalizedPaymentStatus === 'paid') {
       backendStatus = 'captured';
-    } else if (paymentStatus === 'COD') {
-      backendStatus = 'cod';
-      actualDisplayStatus = 'COD';
-    } else if (paymentStatus === 'Pending') {
+      actualDisplayStatus = 'Paid';
+    } else if (paymentStatus === 'COD' || normalizedPaymentStatus === 'cod') {
+      backendStatus = 'captured';
+      actualDisplayStatus = 'Paid';
+    } else if (paymentStatus === 'Pending' || normalizedPaymentStatus === 'pending') {
       backendStatus = 'pending';
+      actualDisplayStatus = 'Pending';
     }
 
     // Initialize paymentInfo if not exists
@@ -838,8 +846,8 @@ router.put('/orders/:orderId/payment-status', async (req, res) => {
     order.paymentInfo.displayStatus = actualDisplayStatus;
     order.paymentInfo.updatedAt = new Date();
     
-    // Set payment method for COD
-    if (actualDisplayStatus === 'COD' || paymentStatus === 'COD') {
+    // Preserve COD order method while allowing the payment status to become Paid.
+    if ((paymentStatus === 'COD' || normalizedPaymentStatus === 'cod') && !order.paymentMethod) {
       order.paymentMethod = 'cod';
     }
 
@@ -1060,14 +1068,25 @@ router.get('/orders/email/:email', async (req, res) => {
 // Guest orders को linked करने का API
 router.post('/link-guest-orders', async (req, res) => {
   const { email, userId } = req.body;
+  const emailRegex = new RegExp(`^${escapeRegExp(normalizeOrderEmail(email))}$`, 'i');
 
   try {
     const guestOrders = await Order.find({
-      $or: [
-        { email: { $regex: new RegExp(`^${email}$`, 'i') } },
-        { userEmail: { $regex: new RegExp(`^${email}$`, 'i') } }
+      $and: [
+        {
+          $or: [
+            { email: emailRegex },
+            { userEmail: emailRegex }
+          ]
+        },
+        {
+          $or: [
+            { userId: { $exists: false } },
+            { userId: /^guest_/ },
+            { isGuest: true }
+          ]
+        }
       ],
-      userId: { $exists: false }
     });
 
     if (guestOrders.length === 0) {
@@ -1101,6 +1120,7 @@ router.post('/link-guest-orders', async (req, res) => {
 // Guest orders को logged-in user से link करने का API
 router.post('/orders/link-guest-orders', async (req, res) => {
   const { email, userId } = req.body;
+  const emailRegex = new RegExp(`^${escapeRegExp(normalizeOrderEmail(email))}$`, 'i');
 
   console.log("=== LINKING GUEST ORDERS ===");
   console.log("Email:", email);
@@ -1115,14 +1135,20 @@ router.post('/orders/link-guest-orders', async (req, res) => {
 
   try {
     const guestOrders = await Order.find({
-      $or: [
-        { email: { $regex: new RegExp(`^${email}$`, 'i') } },
-        { userEmail: { $regex: new RegExp(`^${email}$`, 'i') } }
-      ],
-      $or: [
-        { userId: { $exists: false } },
-        { userId: /^guest_/ },
-        { isGuest: true }
+      $and: [
+        {
+          $or: [
+            { email: emailRegex },
+            { userEmail: emailRegex }
+          ]
+        },
+        {
+          $or: [
+            { userId: { $exists: false } },
+            { userId: /^guest_/ },
+            { isGuest: true }
+          ]
+        }
       ]
     });
 
@@ -1514,8 +1540,7 @@ router.post('/createPaymentOrder', async (req, res) => {
         if (razorpayError.error.description === 'Authentication failed') {
           return res.status(500).json({
             success: false,
-            message: "Payment gateway authentication failed. Please check Razorpay configuration.",
-            error: "Authentication failed"
+            message: "Payment gateway authentication failed. Please check Razorpay configuration."
           });
         }
       }
@@ -1526,6 +1551,95 @@ router.post('/createPaymentOrder', async (req, res) => {
         error: razorpayError.message,
         details: razorpayError.error
       });
+    }
+
+    // Create a pending order in the database to prevent missing orders if verification fails or is bypassed
+    try {
+      let resolvedEmail = email || '';
+      let resolvedPhone = phone || '';
+      let resolvedName = req.body.userName || req.body.fullName || req.body.name || '';
+      let isGuestUser = true;
+
+      if (userId && !String(userId).startsWith('guest_') && mongoose.Types.ObjectId.isValid(userId)) {
+        const userObj = await Admin.findById(userId).lean();
+        if (userObj) {
+          resolvedEmail = resolvedEmail || userObj.email;
+          resolvedPhone = resolvedPhone || userObj.phone;
+          resolvedName = resolvedName || userObj.name;
+          isGuestUser = false;
+        }
+      }
+
+      resolvedEmail = resolvedEmail.toLowerCase().trim() || 'guest@drbskhealthcare.com';
+      resolvedName = resolvedName.trim() || resolvedEmail.split('@')[0] || 'Customer';
+
+      let formattedPhone = resolvedPhone.toString().trim();
+      formattedPhone = formattedPhone.replace(/^\+91/, '').replace(/^91/, '');
+      if (/^\d{10}$/.test(formattedPhone)) {
+        formattedPhone = `+91${formattedPhone}`;
+      } else {
+        formattedPhone = '+910000000000'; // fallback
+      }
+
+      const itemsWithMedia = await Promise.all(paymentItems.map(async (item) => {
+        let media = [];
+        let productDetails = {};
+        
+        try {
+          const product = await Product.findById(item.productId);
+          if (product) {
+            media = product.media || [];
+            media = media.map(mediaItem => ({
+              ...mediaItem,
+              url: processMediaUrl(mediaItem.url)
+            }));
+            productDetails = {
+              category: product.category,
+              description: product.description
+            };
+          }
+        } catch (error) {
+          console.error(`Error fetching product ${item.productId} in createPaymentOrder:`, error.message);
+        }
+        
+        return {
+          productId: item.productId.toString(),
+          name: item.name.toString().trim(),
+          quantity: parseInt(item.quantity) || 1,
+          price: parseFloat(item.price) || 0,
+          media: media,
+          ...productDetails
+        };
+      }));
+
+      const pendingOrderData = {
+        userId: userId,
+        userEmail: resolvedEmail,
+        userName: resolvedName,
+        email: resolvedEmail,
+        items: itemsWithMedia,
+        address: (address || 'N/A').toString().trim(),
+        phone: formattedPhone,
+        totalAmount: orderTotal,
+        razorpayOrderId: razorpayOrder.id,
+        isGuest: isGuestUser,
+        paymentMethod: 'online',
+        paymentInfo: {
+          status: 'created',
+          amount: orderTotal,
+          displayStatus: 'Pending',
+          updatedAt: new Date()
+        },
+        status: 'Pending',
+        emailSent: false,
+        createdAt: new Date()
+      };
+
+      const pendingOrder = new Order(pendingOrderData);
+      await pendingOrder.save();
+      console.log(`✅ Pending order created in database: ${pendingOrder._id} for Razorpay Order: ${razorpayOrder.id}`);
+    } catch (saveError) {
+      console.error("⚠️ Error saving pending order in createPaymentOrder:", saveError.message);
     }
 
     const checkoutToken = checkoutMode === 'magic'
@@ -1664,6 +1778,7 @@ router.post('/verifyPayment', async (req, res) => {
       });
     }
 
+    const codEnabled = await isCodEnabled();
     const isCodPayment =
       codEnabled &&
       paymentDetails.method === 'cod' &&
@@ -1684,7 +1799,7 @@ router.post('/verifyPayment', async (req, res) => {
       magicCustomer.shipping_address ||
       magicCustomer.billing_address ||
       {};
-    const resolvedEmail = magicCustomer.email || paymentDetails.email || email;
+    const resolvedEmail = normalizeOrderEmail(email || magicCustomer.email || paymentDetails.email);
     const resolvedPhone =
       magicAddress.contact ||
       magicCustomer.contact ||
@@ -1757,7 +1872,22 @@ router.post('/verifyPayment', async (req, res) => {
     }
 
     const existingOrder = await Order.findOne({ razorpayOrderId: razorpay_order_id });
-    if (existingOrder) {
+    if (existingOrder && existingOrder.paymentInfo?.status === 'captured') {
+      if (!existingOrder.emailSent) {
+        const resendTo = normalizeOrderEmail(existingOrder.userEmail || existingOrder.email || resolvedEmail);
+        if (resendTo) {
+          const emailResult = await sendOrderConfirmationEmailDynamic(
+            existingOrder.toObject(),
+            resendTo,
+            existingOrder.userName || resolvedName || 'Customer'
+          );
+          existingOrder.emailSent = Boolean(emailResult.success);
+          existingOrder.emailSentAt = emailResult.success ? new Date() : existingOrder.emailSentAt;
+          existingOrder.emailError = emailResult.success ? null : emailResult.error;
+          await existingOrder.save();
+        }
+      }
+
       return res.status(200).json({
         success: true,
         message: "Order was already created",
@@ -1806,7 +1936,7 @@ router.post('/verifyPayment', async (req, res) => {
     
     if (!user && resolvedEmail) {
       try {
-        user = await Admin.findOne({ email: resolvedEmail.toLowerCase().trim() });
+        user = await Admin.findOne({ email: resolvedEmail });
       } catch (err) {
         console.error("Error finding user by email:", err.message);
       }
@@ -1820,7 +1950,7 @@ router.post('/verifyPayment', async (req, res) => {
       try {
         user = await Admin.create({
           name: resolvedName || resolvedEmail.split('@')[0] || 'Customer',
-          email: resolvedEmail.toLowerCase().trim(),
+          email: resolvedEmail,
           phone: formattedPhone,
           password: hashedPassword,
           address: resolvedAddress ? [resolvedAddress] : [],
@@ -1858,7 +1988,7 @@ router.post('/verifyPayment', async (req, res) => {
 
     if (user) {
       verifiedUserId = user._id;
-      userEmail = user.email;
+      userEmail = resolvedEmail || normalizeOrderEmail(user.email);
       userName = user.name || resolvedName || 'Customer';
       isGuest = false;
     } else {
@@ -1907,7 +2037,7 @@ router.post('/verifyPayment', async (req, res) => {
       userId: verifiedUserId,
       userEmail: userEmail,
       userName: userName,
-      email: resolvedEmail,
+      email: userEmail,
       items: itemsWithMedia,
       address: resolvedAddress.toString().trim(),
       shippingAddress: {
@@ -1941,9 +2071,32 @@ router.post('/verifyPayment', async (req, res) => {
 
     let savedOrder;
     try {
-      const newOrder = new Order(orderData);
-      savedOrder = await newOrder.save();
-      console.log("✅ Order created in database:", savedOrder._id);
+      if (existingOrder) {
+        // Update existing order details with verification info
+        existingOrder.paymentInfo = {
+          paymentId: razorpay_payment_id,
+          amount: Number(razorpayOrderDetails?.amount || paymentDetails.amount) / 100,
+          status: isCodPayment ? 'pending' : 'captured',
+          method: paymentDetails.method,
+          ...(isCodPayment ? {} : { capturedAt: new Date() }),
+          updatedAt: new Date()
+        };
+        // Update user info if missing/modified
+        existingOrder.userId = verifiedUserId;
+        existingOrder.userEmail = userEmail;
+        existingOrder.userName = userName;
+        existingOrder.email = userEmail;
+        existingOrder.address = resolvedAddress.toString().trim();
+        existingOrder.phone = formattedPhone;
+        existingOrder.isGuest = isGuest;
+        
+        savedOrder = await existingOrder.save();
+        console.log("✅ Existing order updated and verified:", savedOrder._id);
+      } else {
+        const newOrder = new Order(orderData);
+        savedOrder = await newOrder.save();
+        console.log("✅ Order created in database:", savedOrder._id);
+      }
 
       await createDelhiveryShipmentForOrder(savedOrder);
       
@@ -2491,19 +2644,111 @@ router.post('/orders/:orderId/resend-email', async (req, res) => {
 // Get Payment Status
 router.get('/paymentStatus/:razorpayOrderId', async (req, res) => {
   const { razorpayOrderId } = req.params;
+  const mongoose = require('mongoose');
 
   try {
-    const order = await Order.findOne({ razorpayOrderId: razorpayOrderId });
+    // Find order by either DB _id or razorpayOrderId
+    const query = {
+      $or: [
+        { razorpayOrderId: razorpayOrderId }
+      ]
+    };
+    if (mongoose.Types.ObjectId.isValid(razorpayOrderId)) {
+      query.$or.push({ _id: new mongoose.Types.ObjectId(razorpayOrderId) });
+    }
+
+    const order = await Order.findOne(query);
     
     if (order) {
+      // If the order exists but contains placeholder details, fetch from Razorpay to update them dynamically
+      if (
+        order.address === 'N/A' ||
+        order.userName === 'guest' ||
+        order.phone === '+910000000000' ||
+        order.userEmail === 'guest@drbskhealthcare.com'
+      ) {
+        try {
+          console.log(`Dynamically updating placeholders for order ${order.orderId || order._id} from Razorpay...`);
+          const { instance: rzp } = await getRazorpay();
+          const razorpayOrder = await rzp.orders.fetch(order.razorpayOrderId);
+          
+          const magicCustomer = razorpayOrder?.customer_details || {};
+          const magicAddress = magicCustomer.shipping_address || magicCustomer.billing_address || {};
+          const resolvedEmail = magicCustomer.email || order.userEmail;
+          const resolvedPhone = magicAddress.contact || magicCustomer.contact || order.phone;
+          const resolvedName = magicAddress.name || magicCustomer.name || order.userName;
+          const resolvedAddress = [
+            magicAddress.line1,
+            magicAddress.line2,
+            magicAddress.city,
+            magicAddress.state,
+            magicAddress.zipcode,
+            magicAddress.country
+          ].filter(Boolean).join(', ');
+
+          if (resolvedEmail && resolvedEmail !== 'guest@drbskhealthcare.com') {
+            order.userEmail = resolvedEmail.toLowerCase().trim();
+            order.email = resolvedEmail.toLowerCase().trim();
+          }
+          if (resolvedName && resolvedName !== 'guest') {
+            order.userName = resolvedName.trim();
+          }
+          if (resolvedPhone) {
+            let formattedPhone = resolvedPhone.toString().trim();
+            formattedPhone = formattedPhone.replace(/^\+91/, '').replace(/^91/, '');
+            if (/^\d{10}$/.test(formattedPhone)) {
+              order.phone = `+91${formattedPhone}`;
+            }
+          }
+          if (resolvedAddress) {
+            order.address = resolvedAddress.toString().trim();
+          }
+          
+          await order.save();
+          console.log(`✅ Order ${order.orderId || order._id} details updated dynamically`);
+        } catch (rzpErr) {
+          console.error("⚠️ Failed to update placeholders dynamically:", rzpErr.message);
+        }
+      }
+
+      // Also let's check payment status from Razorpay if it's still 'created' or 'pending' in our DB
+      if (order.paymentInfo?.status === 'created' || order.paymentInfo?.status === 'pending') {
+        try {
+          const { instance: rzp } = await getRazorpay();
+          const payments = await rzp.orders.fetchPayments(order.razorpayOrderId);
+          
+          if (payments && payments.items && payments.items.length > 0) {
+            const successfulPayment = payments.items.find(p => p.status === 'captured');
+            if (successfulPayment) {
+              order.paymentInfo = {
+                paymentId: successfulPayment.id,
+                amount: successfulPayment.amount / 100,
+                status: 'captured',
+                method: successfulPayment.method,
+                capturedAt: successfulPayment.created_at ? new Date(successfulPayment.created_at * 1000) : new Date(),
+                updatedAt: new Date()
+              };
+              order.status = 'Confirmed';
+              await order.save();
+              console.log(`✅ Order ${order.orderId || order._id} payment status updated to captured dynamically`);
+            }
+          }
+        } catch (payErr) {
+          console.error("⚠️ Failed to check payments dynamically:", payErr.message);
+        }
+      }
+
       return res.status(200).json({
         success: true,
         orderExists: true,
         order: order,
+        paymentInfo: order.paymentInfo,
+        refundInfo: order.refundInfo,
         message: "Order found in database"
       });
     }
 
+    // Fallback to fetch from Razorpay if not found in database by razorpayOrderId
     const { instance: rzp } = await getRazorpay();
     const razorpayOrder = await rzp.orders.fetch(razorpayOrderId);
     const payments = await rzp.orders.fetchPayments(razorpayOrderId);
@@ -2594,12 +2839,63 @@ router.get('/orders/by-email/:email', async (req, res) => {
   }
 });
 
+// Backward-compatible alias for clients that call /api/orders/user/:userId
+router.get('/orders/user/:userId', async (req, res) => {
+  const { userId } = req.params;
+
+  try {
+    const orders = await Order.find(buildUserIdOrderQuery(userId))
+      .populate({
+        path: 'items.productId',
+        model: 'Product',
+        select: 'name price media category description gst'
+      })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const processedOrders = await enrichOrderCustomerNames(orders.map(order => {
+      if (order.items) {
+        order.items = order.items.map(item => {
+          if (item.media && Array.isArray(item.media) && item.media.length > 0) {
+            item.media = item.media.map(mediaItem => ({
+              ...mediaItem,
+              url: processMediaUrl(mediaItem.url)
+            }));
+          }
+          else if (item.productId && item.productId.media && Array.isArray(item.productId.media)) {
+            item.productId.media = item.productId.media.map(mediaItem => ({
+              ...mediaItem,
+              url: processMediaUrl(mediaItem.url)
+            }));
+          }
+          return item;
+        });
+      }
+      return order;
+    }));
+
+    res.status(200).json({
+      success: true,
+      orders: processedOrders,
+      totalCount: processedOrders.length
+    });
+
+  } catch (error) {
+    console.error("Error fetching user orders:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to fetch orders",
+      error: error.message
+    });
+  }
+});
+
 // Get Orders by User ID
 router.get('/orders/:userId', async (req, res) => {
   const { userId } = req.params;
 
   try {
-    const orders = await Order.find({ userId })
+    const orders = await Order.find(buildUserIdOrderQuery(userId))
       .populate({
         path: 'items.productId',
         model: 'Product',
@@ -3683,4 +3979,3 @@ router.get('/orders/:orderId/invoice', async (req, res) => {
 });
 
 module.exports = router;
-
