@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const PaymentSettings = require('../models/PaymentSettings');
 const EmailSettings = require('../models/EmailSettings');
+const { createMailTransporter } = require('../utils/mailTransporter');
 
 // Get payment settings
 router.get('/cash-on-delivery', async (req, res) => {
@@ -57,15 +58,22 @@ router.get('/email-settings', async (req, res) => {
 router.put('/email-settings', async (req, res) => {
   try {
     const { senderEmail, senderPassword, ownerEmail } = req.body;
+    const normalizedSenderEmail = senderEmail !== undefined ? String(senderEmail || '').trim() : undefined;
+    const normalizedSenderPassword = senderPassword !== undefined ? String(senderPassword || '').replace(/\s+/g, '') : undefined;
+    const normalizedOwnerEmail = ownerEmail !== undefined ? String(ownerEmail || '').trim() : undefined;
 
     let settings = await EmailSettings.findOne();
 
     if (!settings) {
-      settings = await EmailSettings.create({ senderEmail, senderPassword, ownerEmail });
+      settings = await EmailSettings.create({
+        senderEmail: normalizedSenderEmail,
+        senderPassword: normalizedSenderPassword,
+        ownerEmail: normalizedOwnerEmail
+      });
     } else {
-      if (senderEmail !== undefined) settings.senderEmail = senderEmail;
-      if (senderPassword !== undefined) settings.senderPassword = senderPassword;
-      if (ownerEmail !== undefined) settings.ownerEmail = ownerEmail;
+      if (normalizedSenderEmail !== undefined) settings.senderEmail = normalizedSenderEmail;
+      if (normalizedSenderPassword !== undefined) settings.senderPassword = normalizedSenderPassword;
+      if (normalizedOwnerEmail !== undefined) settings.ownerEmail = normalizedOwnerEmail;
       await settings.save();
     }
 
@@ -83,44 +91,32 @@ router.post('/email-settings/test', async (req, res) => {
       return res.status(400).json({ success: false, message: "Please save all configuration fields first before testing" });
     }
 
-    const nodemailer = require('nodemailer');
-    const transporter = nodemailer.createTransport({
-      host: 'smtp.gmail.com',
-      port: 587,
-      secure: false,
-      auth: {
-        user: settings.senderEmail,
-        pass: settings.senderPassword
-      },
-      tls: {
-        rejectUnauthorized: false
-      }
-    });
+    const { transporter, senderEmail, ownerEmail } = await createMailTransporter();
 
     const mailOptions = {
       from: {
         name: 'Dr BSK System Test',
-        address: settings.senderEmail
+        address: senderEmail
       },
-      to: settings.ownerEmail,
+      to: ownerEmail,
       subject: 'Dr BSK Portal - SMTP Configuration Test',
       html: `
         <h3>SMTP Configuration Test Succeeded!</h3>
         <p>This is a test email sent from the Dr BSK Healthcare portal admin panel.</p>
         <p>If you received this email, it means your SMTP configuration details are correct and working perfectly.</p>
-        <p><strong>Sender Email:</strong> ${settings.senderEmail}</p>
-        <p><strong>Owner Notification Email:</strong> ${settings.ownerEmail}</p>
+        <p><strong>Sender Email:</strong> ${senderEmail}</p>
+        <p><strong>Owner Notification Email:</strong> ${ownerEmail}</p>
         <p style="color: #777; font-size: 12px; margin-top: 20px;">Sent at: ${new Date().toLocaleString()}</p>
       `,
       text: `SMTP Configuration Test Succeeded!
 This is a test email sent from the Dr BSK Healthcare portal admin panel.
 If you received this email, it means your SMTP configuration details are correct and working perfectly.
-Sender Email: ${settings.senderEmail}
-Owner Notification Email: ${settings.ownerEmail}
+Sender Email: ${senderEmail}
+Owner Notification Email: ${ownerEmail}
 Sent at: ${new Date().toLocaleString()}`
     };
 
-    console.log(`Sending SMTP test email from ${settings.senderEmail} to ${settings.ownerEmail}...`);
+    console.log(`Sending SMTP test email from ${senderEmail} to ${ownerEmail}...`);
     const info = await transporter.sendMail(mailOptions);
     console.log(`✅ SMTP test email sent successfully: ${info.messageId}`);
 

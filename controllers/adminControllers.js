@@ -4,13 +4,12 @@ const bcrypt = require("bcryptjs");
 const path = require("path");
 const multer = require("multer");
 const fs = require("fs");
-const nodemailer = require("nodemailer");
 const Admin = require("../models/admin");
 const WholesalePartner = require("../models/wholeSale");
 const crypto = require('crypto');
 const Order = require("../models/order");
 const mongoose = require('mongoose');
-const EmailSettings = require("../models/EmailSettings");
+const { createMailTransporter } = require("../utils/mailTransporter");
 require("dotenv").config();
 
 // OTP Model
@@ -50,6 +49,13 @@ const findUser = async (email) => {
   return null;
 };
 
+const findActiveOtp = (criteria) =>
+  OTP.findOne({
+    ...criteria,
+    verified: false,
+    expiresAt: { $gt: new Date() }
+  }).sort({ createdAt: -1 });
+
 // Send OTP function
 const sendOtp = async (req, res) => {
   try {
@@ -60,8 +66,7 @@ const sendOtp = async (req, res) => {
       return res.status(400).json({ message: 'Email or phone is required' });
     }
     
-    const otp = crypto.randomInt(100000, 999999).toString();
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    let otp;
     
     if (email) {
       let user = await findAdminByEmail(email);
@@ -71,9 +76,19 @@ const sendOtp = async (req, res) => {
           return res.status(404).json({ message: 'Email not registered' });
         }
       }
-      
-      await OTP.deleteMany({ email });
-      await OTP.create({ email, otp, expiresAt, type: 'email' });
+
+      let otpRecord = await findActiveOtp({ email, type: 'email' });
+      if (!otpRecord) {
+        otp = crypto.randomInt(100000, 999999).toString();
+        await OTP.deleteMany({ email });
+        otpRecord = await OTP.create({
+          email,
+          otp,
+          expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+          type: 'email'
+        });
+      }
+      otp = otpRecord.otp;
       await sendEmailOtp(email, otp);
       
     } else if (phone) {
@@ -84,9 +99,19 @@ const sendOtp = async (req, res) => {
           return res.status(404).json({ message: 'Phone number not registered' });
         }
       }
-      
-      await OTP.deleteMany({ phone });
-      await OTP.create({ phone, otp, expiresAt, type: 'phone' });
+
+      let otpRecord = await findActiveOtp({ phone, type: 'phone' });
+      if (!otpRecord) {
+        otp = crypto.randomInt(100000, 999999).toString();
+        await OTP.deleteMany({ phone });
+        otpRecord = await OTP.create({
+          phone,
+          otp,
+          expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+          type: 'phone'
+        });
+      }
+      otp = otpRecord.otp;
       await sendSmsOtp(phone, otp);
     }
     
@@ -105,32 +130,13 @@ const sendOtp = async (req, res) => {
 // Email sending function
 const sendEmailOtp = async (email, otp) => {
   try {
-    let settings = await EmailSettings.findOne();
-    if (!settings) {
-      settings = await EmailSettings.create({});
-    }
-
-    const smtpUser = settings.senderEmail || process.env.SMTP_USER || 'drbskhealthcare@gmail.com';
-    const smtpPass = settings.senderPassword || process.env.SMTP_PASS || '***REMOVED***';
-
-    const transporter = nodemailer.createTransport({
-      host: 'smtp.gmail.com',
-      port: 587,
-      secure: false,
-      auth: {
-        user: smtpUser,
-        pass: smtpPass
-      },
-      tls: {
-        rejectUnauthorized: false
-      }
-    });
+    const { transporter, senderEmail } = await createMailTransporter();
     
     const { getOtpTemplate } = require('../utils/emailTemplates');
     const mailOptions = {
       from: {
         name: process.env.STORE_NAME || 'Dr BSK Healthcare',
-        address: smtpUser
+        address: senderEmail
       },
       to: email,
       subject: 'Your OTP for Login',
@@ -155,7 +161,8 @@ const sendSmsOtp = async (phone, otp) => {
 const loginWithOtp = async (req, res) => {
   try {
     const email = normalizeEmail(req.body.email);
-    const { phone, otp } = req.body;
+    const { phone } = req.body;
+    const otp = String(req.body.otp || '').trim();
     
     if ((!email && !phone) || !otp) {
       return res.status(400).json({ 
@@ -220,13 +227,19 @@ const loginWithOtp = async (req, res) => {
     let linkedOrdersCount = 0;
     if (email && type === 'admin') {
       const guestOrders = await Order.find({
-        $or: [
-          { email: { $regex: new RegExp(`^${email}$`, 'i') } },
-          { userEmail: { $regex: new RegExp(`^${email}$`, 'i') } }
-        ],
-        $or: [
-          { userId: { $exists: false } },
-          { userId: null }
+        $and: [
+          {
+            $or: [
+              { email: { $regex: new RegExp(`^${escapeRegex(email)}$`, 'i') } },
+              { userEmail: { $regex: new RegExp(`^${escapeRegex(email)}$`, 'i') } }
+            ]
+          },
+          {
+            $or: [
+              { userId: { $exists: false } },
+              { userId: null }
+            ]
+          }
         ]
       });
 
@@ -707,26 +720,7 @@ const sendCustomEmail = async (req, res) => {
       return res.status(400).json({ success: false, message: "Recipient email, subject and body are required" });
     }
 
-    let settings = await EmailSettings.findOne();
-    if (!settings) {
-      settings = await EmailSettings.create({});
-    }
-
-    const smtpUser = settings.senderEmail || process.env.SMTP_USER || 'drbskhealthcare@gmail.com';
-    const smtpPass = settings.senderPassword || process.env.SMTP_PASS || '***REMOVED***';
-
-    const transporter = nodemailer.createTransport({
-      host: 'smtp.gmail.com',
-      port: 587,
-      secure: false,
-      auth: {
-        user: smtpUser,
-        pass: smtpPass
-      },
-      tls: {
-        rejectUnauthorized: false
-      }
-    });
+    const { transporter, senderEmail } = await createMailTransporter();
 
     const attachments = [];
     if (req.files && req.files.length > 0) {
@@ -741,7 +735,7 @@ const sendCustomEmail = async (req, res) => {
     const mailOptions = {
       from: {
         name: process.env.STORE_NAME || 'Dr BSK Healthcare',
-        address: smtpUser
+        address: senderEmail
       },
       to: to,
       subject: subject,

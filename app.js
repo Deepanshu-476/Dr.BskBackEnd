@@ -6,13 +6,12 @@ const adminRoutes = require("./routes/admin");
 const usersRoutes = require("./routes/users");
 const productController = require("./controllers/productControllers");
 const orderRoutes = require("./routes/order");
-const nodemailer = require('nodemailer');
 const razorpayWebhookRouter = require('./routes/razorpayWebhook');
-const EmailSettings = require('./models/EmailSettings');
 const facebookRateLimiter = require('./middlewares/facebookRateLimiter');
 const fs = require("fs");
 const path = require('path');
 const { logger, logFilePath } = require("./utils/logger");
+const { createMailTransporter } = require('./utils/mailTransporter');
 
 // Facebook SDK
 const bizSdk = require('facebook-nodejs-business-sdk');
@@ -59,6 +58,7 @@ if (!fs.existsSync(uploadDir)) {
 
 // In-memory OTP store
 const otpStore = {};
+const normalizeOtpEmail = (email = "") => String(email).trim().toLowerCase();
 
 // Facebook Pixel Configuration
 const FACEBOOK_ACCESS_TOKEN = process.env.FACEBOOK_ACCESS_TOKEN || '***REMOVED***';
@@ -339,53 +339,38 @@ app.post('/api/test-facebook-event', async (req, res) => {
 
 // Endpoint to send OTP to email
 app.post('/api/send-otp', async (req, res) => {
-  const { email } = req.body;
+  const email = normalizeOtpEmail(req.body.email);
   if (!email) {
     return res.status(400).json({ message: 'Email is required' });
   }
 
-  // Generate 6-digit OTP
-  const otp = Math.floor(100000 + Math.random() * 900000).toString();
+  const activeRecord = otpStore[email];
+  const otp = activeRecord && Date.now() < activeRecord.expires
+    ? activeRecord.otp
+    : Math.floor(100000 + Math.random() * 900000).toString();
 
   // Store OTP with 5-minute expiry
-  otpStore[email] = { otp, expires: Date.now() + 5 * 60 * 1000 };
+  otpStore[email] = activeRecord && Date.now() < activeRecord.expires
+    ? activeRecord
+    : { otp, expires: Date.now() + 5 * 60 * 1000 };
 
   try {
-    let settings = await EmailSettings.findOne();
-    if (!settings) {
-      settings = await EmailSettings.create({});
-    }
-
-    const smtpUser = settings.senderEmail || process.env.SMTP_USER || 'drbskhealthcare@gmail.com';
-    const smtpPass = settings.senderPassword || process.env.SMTP_PASS || '***REMOVED***';
-
-    const dynamicTransporter = nodemailer.createTransport({
-      host: 'smtp.gmail.com',
-      port: 587,
-      secure: false,
-      auth: {
-        user: smtpUser,
-        pass: smtpPass
-      },
-      tls: {
-        rejectUnauthorized: false
-      }
-    });
+    const { transporter: dynamicTransporter, senderEmail } = await createMailTransporter();
 
     const mailOptions = {
       from: {
         name: process.env.STORE_NAME || 'Dr BSK Healthcare',
-        address: smtpUser
+        address: senderEmail
       },
       to: email,
       subject: 'Your OTP Code',
       text: `Your OTP code is ${otp}. It will expire in 5 minutes.`,
     };
 
-    console.log(`Sending dynamic OTP email from ${smtpUser} to ${email}...`);
+    console.log(`Sending dynamic OTP email from ${senderEmail} to ${email}...`);
     const info = await dynamicTransporter.sendMail(mailOptions);
     logger.info('OTP email sent', { to: email, messageId: info.messageId });
-    res.json({ message: 'OTP sent successfully' });
+    res.json({ success: true, message: 'OTP sent successfully' });
   } catch (error) {
     logger.error('Failed to send OTP email', { error: error.message, stack: error.stack });
     res.status(500).json({ message: error.message });
@@ -394,7 +379,9 @@ app.post('/api/send-otp', async (req, res) => {
 
 // Endpoint to verify OTP with phone and save user
 app.post('/api/verify-otp', async (req, res) => {
-  const { email, otp, name, phone, password, address } = req.body;
+  const { name, phone, password, address } = req.body;
+  const email = normalizeOtpEmail(req.body.email);
+  const otp = String(req.body.otp || '').trim();
 
   if (!email || !otp) {
     return res.status(400).json({ message: 'Email and OTP are required' });
