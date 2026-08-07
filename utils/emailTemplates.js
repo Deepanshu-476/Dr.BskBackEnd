@@ -59,6 +59,23 @@ const getOtpTemplate = (otp) => `
  */
 const getCustomerOrderTemplate = (order, userDetails, newUserDetails = null) => {
   const displayOrderId = order.orderId || `BSK-O-${String(order._id).slice(-8).toUpperCase()}`;
+  const orderItems = Array.isArray(order.items) ? order.items : [];
+  const totalAmount = Number(order.totalAmount) || 0;
+  const codCharge = order.paymentMethod === 'cod' ? Number(order.codCharge) || 0 : 0;
+  const itemsTotal = orderItems.reduce((sum, item) => {
+    return sum + ((Number(item.price) || 0) * (parseInt(item.quantity, 10) || 0));
+  }, 0);
+  const baseAmount = Number(order.baseAmount) || (codCharge > 0 ? Math.max(totalAmount - codCharge, 0) : itemsTotal);
+  const codChargeHtml = codCharge > 0 ? `
+            <tr style="background-color: #ffffff;">
+              <td colspan="3" style="padding: 12px 15px; text-align: right; font-size: 14px; color: #334155; border-top: 1px solid #e2e8f0;">Items Total:</td>
+              <td style="padding: 12px 0; text-align: right; font-size: 14px; color: #1e293b; border-top: 1px solid #e2e8f0;">₹${baseAmount.toFixed(2)}</td>
+            </tr>
+            <tr style="background-color: #ffffff;">
+              <td colspan="3" style="padding: 12px 15px; text-align: right; font-size: 14px; color: #334155;">COD Charge:</td>
+              <td style="padding: 12px 0; text-align: right; font-size: 14px; color: #1e293b;">₹${codCharge.toFixed(2)}</td>
+            </tr>
+  ` : '';
   
   let accountBannerHtml = '';
   if (newUserDetails && newUserDetails.isNew) {
@@ -82,7 +99,7 @@ const getCustomerOrderTemplate = (order, userDetails, newUserDetails = null) => 
     `;
   }
 
-  const itemsHtml = order.items.map(item => `
+  const itemsHtml = orderItems.map(item => `
     <tr style="border-bottom: 1px solid #e2e8f0;">
       <td style="padding: 12px 0; font-size: 14px; color: #1e293b; font-weight: 500;">${item.name}</td>
       <td style="padding: 12px 0; font-size: 14px; color: #64748b; text-align: center;">${item.quantity}</td>
@@ -153,9 +170,10 @@ const getCustomerOrderTemplate = (order, userDetails, newUserDetails = null) => 
           </thead>
           <tbody>
             ${itemsHtml}
+            ${codChargeHtml}
             <tr style="background-color: #f8fafc; font-weight: bold;">
               <td colspan="3" style="padding: 15px; text-align: right; font-size: 14px; color: #334155; border-top: 2px solid #cbd5e1;">Grand Total:</td>
-              <td style="padding: 15px 0; text-align: right; font-size: 18px; color: #8a1f24; border-top: 2px solid #cbd5e1;">₹${parseFloat(order.totalAmount).toFixed(2)}</td>
+              <td style="padding: 15px 0; text-align: right; font-size: 18px; color: #8a1f24; border-top: 2px solid #cbd5e1;">₹${totalAmount.toFixed(2)}</td>
             </tr>
           </tbody>
         </table>
@@ -174,8 +192,25 @@ const getCustomerOrderTemplate = (order, userDetails, newUserDetails = null) => 
  */
 const getOwnerOrderTemplate = (order, userDetails) => {
   const displayOrderId = order.orderId || `BSK-O-${String(order._id).slice(-8).toUpperCase()}`;
+  const orderItems = Array.isArray(order.items) ? order.items : [];
+  const totalAmount = Number(order.totalAmount) || 0;
+  const codCharge = order.paymentMethod === 'cod' ? Number(order.codCharge) || 0 : 0;
+  const itemsTotal = orderItems.reduce((sum, item) => {
+    return sum + ((Number(item.price) || 0) * (parseInt(item.quantity, 10) || 0));
+  }, 0);
+  const baseAmount = Number(order.baseAmount) || (codCharge > 0 ? Math.max(totalAmount - codCharge, 0) : itemsTotal);
+  const codChargeHtml = codCharge > 0 ? `
+    <tr style="border-bottom: 1px solid #e2e8f0;">
+      <td colspan="3" style="padding: 10px 0; font-size: 14px; color: #334155; text-align: right;">Items Total:</td>
+      <td style="padding: 10px 0; font-size: 14px; color: #1e293b; text-align: right; font-weight: 600;">₹${baseAmount.toFixed(2)}</td>
+    </tr>
+    <tr style="border-bottom: 1px solid #e2e8f0;">
+      <td colspan="3" style="padding: 10px 0; font-size: 14px; color: #334155; text-align: right;">COD Charge:</td>
+      <td style="padding: 10px 0; font-size: 14px; color: #1e293b; text-align: right; font-weight: 600;">₹${codCharge.toFixed(2)}</td>
+    </tr>
+  ` : '';
 
-  const itemsHtml = order.items.map(item => `
+  const itemsHtml = orderItems.map(item => `
     <tr style="border-bottom: 1px solid #e2e8f0;">
       <td style="padding: 10px 0; font-size: 14px; color: #1e293b;">${item.name}</td>
       <td style="padding: 10px 0; font-size: 14px; color: #475569; text-align: center;">${item.quantity}</td>
@@ -213,7 +248,7 @@ const getOwnerOrderTemplate = (order, userDetails) => {
           </tr>
           <tr>
             <td style="color: #64748b; font-weight: 500;">Amount Total:</td>
-            <td style="color: #8a1f24; font-weight: 700; text-align: right; font-size: 16px;">₹${parseFloat(order.totalAmount).toFixed(2)}</td>
+            <td style="color: #8a1f24; font-weight: 700; text-align: right; font-size: 16px;">₹${totalAmount.toFixed(2)}</td>
           </tr>
           <tr>
             <td style="color: #64748b; font-weight: 500;">Payment Gateway:</td>
@@ -245,6 +280,11 @@ const getOwnerOrderTemplate = (order, userDetails) => {
           </thead>
           <tbody>
             ${itemsHtml}
+            ${codChargeHtml}
+            <tr style="background-color: #f8fafc; font-weight: bold;">
+              <td colspan="3" style="padding: 12px 0; font-size: 14px; color: #334155; text-align: right; border-top: 2px solid #cbd5e1;">Grand Total:</td>
+              <td style="padding: 12px 0; font-size: 16px; color: #8a1f24; text-align: right; font-weight: 700; border-top: 2px solid #cbd5e1;">₹${totalAmount.toFixed(2)}</td>
+            </tr>
           </tbody>
         </table>
       </div>
