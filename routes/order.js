@@ -3277,10 +3277,17 @@ router.post('/createCOD', async (req, res) => {
     } = req.body;
 
     // Validate required fields
-    if (!userId || !items || !address || !phone || !email || !totalAmount) {
+    if (!userId || !items || !address || !phone || !email || !totalAmount || !pincode) {
       return res.status(400).json({
         success: false,
-        message: 'Required fields are missing'
+        message: 'Required fields including pincode are missing'
+      });
+    }
+
+    if (!/^\d{6}$/.test(String(pincode).trim())) {
+      return res.status(400).json({
+        success: false,
+        message: 'Pincode must be exactly 6 digits'
       });
     }
 
@@ -3466,6 +3473,11 @@ router.post('/createCOD', async (req, res) => {
 
     // Create COD order in database - USING REQUEST AMOUNTS
     console.log("Creating COD order in database...");
+
+    const isPaidOrder = paymentMethod === 'paid' || paymentStatus === 'paid';
+    const resolvedPaymentMethod = isPaidOrder ? 'online' : 'cod';
+    const resolvedPaymentStatus = isPaidOrder ? 'captured' : 'pending';
+    const resolvedOrderStatus = isPaidOrder ? 'Confirmed' : 'Pending';
     
     const orderData = {
       orderId: orderId,
@@ -3475,18 +3487,29 @@ router.post('/createCOD', async (req, res) => {
       email: email,
       items: itemsWithMedia,
       address: address.toString().trim(),
+      shippingAddress: {
+        ...(shippingAddress || {}),
+        line1: shippingAddress?.line1 || line1 || address.toString().trim(),
+        line2: shippingAddress?.line2 || line2 || '',
+        city: shippingAddress?.city || city || '',
+        state: shippingAddress?.state || state || '',
+        zipcode: shippingAddress?.zipcode || zipcode || pincode || '',
+        country: shippingAddress?.country || country || 'India'
+      },
       phone: formattedPhone,
       totalAmount: parseFloat(requestTotal.toFixed(2)), // Use frontend calculated total
       baseAmount: baseAmount ? parseFloat(baseAmount) : parseFloat(requestTotal) - calculatedCodCharge,
       codCharge: calculatedCodCharge,
       isGuest: isGuest || false,
-      paymentMethod: 'cod',
-      paymentStatus: 'pending',
-      status: 'Pending',
+      paymentMethod: resolvedPaymentMethod,
+      paymentStatus: resolvedPaymentStatus,
+      status: resolvedOrderStatus,
       paymentInfo: {
-        method: 'cod',
-        status: 'pending',
-        amount: parseFloat(requestTotal.toFixed(2))
+        method: resolvedPaymentMethod,
+        status: resolvedPaymentStatus,
+        displayStatus: isPaidOrder ? 'Paid' : 'COD',
+        amount: parseFloat(requestTotal.toFixed(2)),
+        ...(isPaidOrder ? { capturedAt: new Date() } : {})
       },
       emailSent: false,
       createdAt: new Date()
@@ -3524,6 +3547,9 @@ router.post('/createCOD', async (req, res) => {
         throw dbError;
       }
     }
+
+    // Create the delivery shipment immediately after the order is saved.
+    await createDelhiveryShipmentForOrder(savedOrder);
 
     // Send confirmation email for COD order
     try {
