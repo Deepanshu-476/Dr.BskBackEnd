@@ -561,7 +561,7 @@ app.use((err, req, res, next) => {
       success: false,
       message: 'Request is too large. Please upload smaller files or fewer large videos at once.'
     });
-  }
+  } 
   
   if (err.message === 'Not an image! Please upload an image.') {
     return res.status(400).json({
